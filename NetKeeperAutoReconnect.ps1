@@ -317,8 +317,19 @@ while ($true) {
     Respond-NcsiProbe
 
     if ($script:ActualOnline) {
-        Write-Log '已确认 NetKeeper 拨号在线，开始守护'
-        break
+        # 已在线：开机初期可能"假在线"（PPP刚建立但不稳），连续验证3秒再确认
+        # 避免"确认在线→立刻掉网→再杀再拨"的二次重连过程，缩短开机恢复时间
+        $stable = $true
+        for ($i = 0; $i -lt 3; $i++) {
+            Start-Sleep -Seconds 1
+            if (-not ((Test-PppLink) -and (Test-Online))) { $stable = $false; break }
+        }
+        if ($stable) {
+            Write-Log '已确认 NetKeeper 拨号在线，开始守护'
+            break
+        }
+        # 不稳定：继续循环，走正常重连流程
+        Write-Log '开机初期拨号不稳定，继续观察' 'WARN'
     }
 
     # 无 PPP 拨号接口 + 以太网直连外网通 → 家里路由器环境
