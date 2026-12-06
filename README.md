@@ -10,14 +10,14 @@ Windows 下 NetKeeper（闪讯）校园网客户端的守护脚本：秒级检�
 - **秒级重连**：每 1 秒检测拨号链路与外网连通性，链路断开立即重连，实测断线到恢复约 4 秒。
 - **开机无感**：启动后先等 NetKeeper 自启拨号完成再开始守护，不会误杀客户端造成二次拨号；
   45 秒仍无网才主动启动一次客户端兜底（可用 `-StartupWaitSeconds` 调整）。
-- **图标准确**：通过本机 NCSI 探测应答 + 2 秒被动轮询，联网/断网图标几秒内同步，
-  不会再出现"有网显示无网"或"没网显示有网"。
-- **永不弹窗**：探测应答由本机返回，校园门户无法劫持出 `msftconnecttest.com` 浏览器页；
-  客户端登录页/广告窗口持续隐藏。
+- **家庭静默模式**：寒假回家用家里路由器上网时，脚本自动识别"以太网直连 + 无 PPP 拨号"，
+  进入静默模式——不启动 NetKeeper、不拨号、不弹窗，直到下次开机重新判定环境。
+- **图标准确**：通过本机 NCSI 探测应答，联网时返回正确内容、断网时返回 204，图标始终跟随真实状态，
+  不会弹 `msftconnecttest.com/redirect` 门户页。
+- **窗口全无感**：独立的窗口隐藏器运行在用户桌面会话，每 2 秒隐藏 NetKeeper 客户端窗口，全程不可见。
 - **静默运行**：`conhost --headless` 承载，无控制台窗口；可选改名 exe 让进程名显示为"校园网断线重连"。
-- **任意电脑即用**：自动探测 NetKeeper 安装目录（进程 → 注册表 → 常见路径 → 浅层搜索）
-  与拨号连接名（PPP 接口 → rasdial → 电话簿），新机器也无需配置。
-- 单实例互斥、日志自动轮转（>5MB 改名 .old）。
+- **任意电脑即用**：自动探测 NetKeeper 安装目录与拨号连接名（PPP 接口 → rasdial → 电话簿），新机器无需配置。
+- 单实例互斥、日志自动轮转（>5MB 改名 .old）、心跳日志便于排错。
 
 ## 环境要求
 
@@ -63,15 +63,16 @@ powershell -ExecutionPolicy Bypass -File .\NetKeeperAutoReconnect.ps1 -Once    #
 3. **重连动作**：`rasdial <连接> /disconnect` 清残留 → 结束 `NK.exe` → 启动 `NetKeeper.exe`
    （客户端用已保存的账号自动拨号，脚本不接触任何密码）→ 0.5 秒轮询等恢复。
 4. **网络图标**：脚本在 `127.0.0.1:80` 应答 Windows 的 NCSI 探测——实际在线时返回
-   `Microsoft Connect Test`，离线时直接中止连接。配合 hosts 指向与 `PassivePollPeriod=2`，
-   图标始终跟随真实网络状态，且门户无法触发浏览器弹窗。
+   `Microsoft Connect Test`，离线时返回 204（无内容）让 Windows 认为"已连接"，
+   不会弹 `msftconnecttest.com/redirect` 门户页。
+5. **环境识别**：启动时检测"无 PPP 拨号 + 以太网直连外网通"判定为家庭路由器环境，
+   进入静默模式（不启动 NetKeeper、不拨号、不弹窗），下次开机重新判定。
 
 ### 对系统的修改（卸载脚本可全部还原）
 
 - 计划任务 `NetKeeper自动重连`：用户登录后 5 秒、最高权限、静默启动守护。
+- 计划任务 `NetKeeper窗口隐藏器`：用户登录后 10 秒、隐藏客户端窗口。
 - hosts：追加 `127.0.0.1 www.msftconnecttest.com`。
-- 注册表 `HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet`：
-  启用主动探测（默认配置）并新增 `PassivePollPeriod=2`。
 
 ## 进程名（可选）
 

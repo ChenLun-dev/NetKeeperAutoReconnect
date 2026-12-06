@@ -22,3 +22,15 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Write-Host "已注册并启动计划任务：$TaskName（登录后 $Delay 触发，最高权限，全程静默）" -ForegroundColor Green
+
+# 注册窗口隐藏器（登录时触发，运行在用户桌面会话，负责隐藏 NetKeeper 窗口）
+$hiderPs1 = Join-Path $root 'HideNetKeeperWindow.ps1'
+if (Test-Path $hiderPs1) {
+    $hiderAction = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
+        -Argument "--headless `"$exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$hiderPs1`""
+    $hiderTrigger = New-ScheduledTaskTrigger -AtLogOn
+    $hiderTrigger.Delay = 'PT10S'
+    Register-ScheduledTask -TaskName 'NetKeeper窗口隐藏器' -Action $hiderAction -Trigger $hiderTrigger -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName 'NetKeeper窗口隐藏器'
+    Write-Host "已注册并启动计划任务：NetKeeper窗口隐藏器（登录后 10 秒触发，负责隐藏客户端窗口）" -ForegroundColor Green
+}

@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Continue'
 
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Stop-ScheduledTask -TaskName 'NetKeeper窗口隐藏器' -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName 'NetKeeper窗口隐藏器' -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name '校园网断线重连' -ErrorAction SilentlyContinue | Stop-Process -Force
 
 # 移除本机 NCSI 应答配置，恢复系统默认

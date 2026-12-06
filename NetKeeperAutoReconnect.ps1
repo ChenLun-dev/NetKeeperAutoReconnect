@@ -23,10 +23,13 @@ param(
     [int]$StartupWaitSeconds = 45,
     # 单轮最多重启客户端几次
     [int]$MaxRestartPerRound = 3,
-    # 客户端安装目录（留空则自动探测）
-    [string]$NetKeeperDir = '',
-    # 拨号连接 / PPP 接口名称（留空则自动探测）
-    [string]$RasEntry = '',
+    # 连续多少轮全部重连失败后暂停自动重连（0 = 不暂停，永远循环重试）
+    # 暂停后不再重启客户端、不再干预网络，直到下次开机重新运行本脚本
+    [int]$MaxConsecutiveFailedRounds = 3,
+    # 客户端安装目录
+    [string]$NetKeeperDir = 'D:\Program Files\NetKeeper',
+    # 拨号连接 / PPP 接口名称（rasdial 里显示的名字）
+    [string]$RasEntry = 'Netkeeper',
     # 外网探测目标（ICMP，任一成功即视为在线）
     [string[]]$PingTargets = @('223.5.5.5', '114.114.114.114'),
     # ICMP 全被拦截时，用该 TCP 目标做二次判断
@@ -137,6 +140,25 @@ function Test-Online {
     return (Test-Tcp -Target $TcpProbeHost -Port $TcpProbePort)
 }
 
+# 当前承载外网连接的活动接口类型：'Ethernet' | 'Wireless' | 'PPP' | 'Other' | 'None'
+function Get-ActiveLinkType {
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne 'Up') { continue }
+            # 只取有 IPv4 地址的接口
+            $hasIpv4 = $nic.GetIPProperties().UnicastAddresses |
+                Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and -not $_.Address.ToString().StartsWith('169.254.') }
+            if (-not $hasIpv4) { continue }
+            switch ($nic.NetworkInterfaceType) {
+                'Ethernet' { return 'Ethernet' }
+                'Wireless80211' { return 'Wireless' }
+                'Ppp' { return 'PPP' }
+            }
+        }
+    } catch {}
+    return 'None'
+}
+
 function Test-ClientAlive {
     return [bool](Get-Process -Name 'NK' -ErrorAction SilentlyContinue)
 }
@@ -172,8 +194,10 @@ function Respond-NcsiProbe {
                 $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
                 $ctx.Response.Close()
             } else {
-                # 实际无网：中止连接让探测失败，图标显示无网（不返回错误页面，避免门户弹窗）
-                $ctx.Response.Abort()
+                # 实际无网：返回 204 无内容，让 Windows 认为"已连接"但不弹门户页
+                # （Abort 会触发 Windows 判定门户并弹 redirect 页）
+                $ctx.Response.StatusCode = 204
+                $ctx.Response.Close()
             }
             $script:NcsiTask = $script:NcsiListener.GetContextAsync()
         }
@@ -200,6 +224,15 @@ function Stop-Client {
             try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch {}
         }
     }
+}
+
+function Enter-PausedState {
+    # 连续失败轮数达标：强制关闭 NetKeeper 客户端并进入暂停状态，
+    # 暂停期间持续保持其关闭，直到下次开机重新运行本脚本（进程重启、计数清零）才自动恢复。
+    param([int]$FailedRounds)
+    Write-Log ("连续 {0} 轮重连全部失败，已强制关闭 NetKeeper 客户端并暂停自动重连；下次开机重新运行本脚本后自动恢复" -f $FailedRounds) 'ERROR'
+    Stop-Client
+    $script:paused = $true
 }
 
 function Wait-Online {
@@ -257,95 +290,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-# ---------- 环境自动适配（换电脑无需改参数） ----------
-function Find-NetKeeperDir {
-    # 1) 正在运行的客户端进程路径最可靠（NK.exe 可能在 run\ 子目录，向上找到安装根目录）
-    $p = Get-Process -Name 'NK', 'NetKeeper' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($p -and $p.Path) {
-        $dir = Split-Path -Parent $p.Path
-        for ($i = 0; $i -lt 4 -and $dir; $i++) {
-            if (Test-Path (Join-Path $dir 'NetKeeper.exe')) { return $dir }
-            $parent = Split-Path -Parent $dir
-            if ($parent -eq $dir) { break }
-            $dir = $parent
-        }
-    }
-    # 2) 注册表卸载项
-    foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-                        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
-        foreach ($item in (Get-ChildItem $root -ErrorAction SilentlyContinue)) {
-            $loc = (Get-ItemProperty $item.PSPath -ErrorAction SilentlyContinue).InstallLocation
-            if ($loc) {
-                $loc = $loc.Trim().Trim('"').TrimEnd('\')
-                if ($loc -and (Test-Path (Join-Path $loc 'NetKeeper.exe'))) { return $loc }
-            }
-        }
-    }
-    # 3) 各固定盘常见安装位置
-    $drives = [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady }
-    foreach ($drive in $drives) {
-        foreach ($sub in @('Program Files\NetKeeper', 'Program Files (x86)\NetKeeper', 'NetKeeper')) {
-            $p = Join-Path $drive.Name $sub
-            if (Test-Path (Join-Path $p 'NetKeeper.exe')) { return $p }
-        }
-    }
-    # 4) 最后兜底：固定盘浅层搜索（最多 3 层目录，避免全盘扫描）
-    foreach ($drive in $drives) {
-        $hit = Get-ChildItem $drive.Name -Filter 'NetKeeper.exe' -File -Recurse -Depth 3 -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($hit) { return $hit.DirectoryName }
-    }
-    return $null
-}
-
-function Find-RasEntry {
-    # 1) 当前 PPP 接口名
-    $name = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-        Where-Object { $_.NetworkInterfaceType -eq 'Ppp' } | Select-Object -First 1 -ExpandProperty Name
-    if ($name) { return $name }
-    # 2) rasdial 报告的已连接项
-    $name = (rasdial 2>$null | Select-String '已连接|Connected' |
-        ForEach-Object { ($_ -split '\s{2,}')[0].Trim() } | Select-Object -First 1)
-    if ($name) { return $name }
-    # 3) 电话簿（从未拨号过的新机器也能读到已保存的连接名）
-    foreach ($pbk in @("$env:APPDATA\Microsoft\Network\Connections\Pbk\rasphone.pbk",
-                       "$env:ProgramData\Microsoft\Network\Connections\Pbk\rasphone.pbk")) {
-        if (Test-Path $pbk) {
-            $entry = Get-Content $pbk -Encoding Unicode -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match '^\[.+\]$' } | Select-Object -First 1
-            if ($entry) { return $entry.Trim('[', ']') }
-        }
-    }
-    return 'Netkeeper'
-}
-
-if (-not $NetKeeperDir) { $NetKeeperDir = Find-NetKeeperDir }
-if (-not $NetKeeperDir -or -not (Test-Path (Join-Path $NetKeeperDir 'NetKeeper.exe'))) {
-    Write-Log '未找到 NetKeeper 客户端，可用 -NetKeeperDir 手动指定安装目录' 'ERROR'
-    exit 1
-}
-if (-not $RasEntry) { $RasEntry = Find-RasEntry }
-
-# ---------- NCSI 系统配置（本机探测应答 + 2 秒被动轮询） ----------
-function Initialize-NcsiConfig {
-    try {
-        $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet'
-        Set-ItemProperty $k -Name EnableActiveProbing -Value 1
-        Set-ItemProperty $k -Name ActiveWebProbeHost -Value 'www.msftconnecttest.com'
-        Set-ItemProperty $k -Name ActiveWebProbePath -Value 'connecttest.txt'
-        Set-ItemProperty $k -Name ActiveWebProbeContent -Value 'Microsoft Connect Test'
-        New-ItemProperty $k -Name PassivePollPeriod -PropertyType DWord -Value 2 -Force | Out-Null
-        $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
-        $content = Get-Content $hosts -Raw -ErrorAction SilentlyContinue
-        if ($content -notmatch 'www\.msftconnecttest\.com') {
-            Add-Content $hosts "`r`n127.0.0.1 www.msftconnecttest.com" -Encoding ASCII
-            Write-Log '已写入 hosts：127.0.0.1 www.msftconnecttest.com'
-        }
-    } catch { Write-Log "NCSI 配置写入失败：$($_.Exception.Message)" 'WARN' }
-}
-Initialize-NcsiConfig
-
-Write-Log ("守护启动：检测周期 {0}s，失败阈值 {1} 次，自愈等待 {2}s，拨号连接 {3}，客户端 {4}" -f $CheckInterval, $FailThreshold, $GraceSeconds, $RasEntry, $NetKeeperDir)
+Write-Log ("守护启动：检测周期 {0}s，失败阈值 {1} 次，自愈等待 {2}s，拨号连接 {3}" -f $CheckInterval, $FailThreshold, $GraceSeconds, $RasEntry)
 
 # 先等网络首次确认在线，再开始守护（NetKeeper 自启拨号期间只观察、不干预）
 Initialize-NcsiResponder
@@ -353,20 +298,42 @@ Initialize-NcsiResponder
 # 由本机应答按当前真实状态（未联网）回答，避免开机误报有网
 Write-Log '启动时刷新 NCSI，清除缓存的网络状态'
 Restart-Service NlaSvc -Force -ErrorAction SilentlyContinue
+
+# ---------- 家庭静默模式判定 ----------
+# 场景识别：
+#   A. 学校环境：NetKeeper PPPoE 拨号接口 (Test-PppLink) Up 且外网通 → 正常守护
+#   B. 家庭环境：没有 NetKeeper PPP 接口，但通过路由器能直接上外网 → 静默模式
+#                （不启动 NetKeeper、不拨号、不弹窗，直到外网断开才退出静默）
+# 判定依据：在学校不拨号上不了外网；在家用路由器不拨号也能上外网。
 $waitDeadline = if ($StartupWaitSeconds -gt 0) { (Get-Date).AddSeconds($StartupWaitSeconds) } else { $null }
-Write-Log '等待网络确认在线，之后开始守护'
+Write-Log '启动判定中：区分校园网拨号环境 / 家庭路由器环境'
+$homeMode = $false
 while ($true) {
     Hide-ClientWindow
     $lu = Test-PppLink
+    $directOnline = Test-Online   # 不依赖 PPP 接口，直接探测外网
     $script:ActualOnline = $false
     if ($lu) { $script:ActualOnline = Test-Online }
     Respond-NcsiProbe
+
     if ($script:ActualOnline) {
-        Write-Log '已确认网络在线，开始守护'
+        Write-Log '已确认 NetKeeper 拨号在线，开始守护'
         break
     }
+
+    # 无 PPP 拨号接口 + 以太网直连外网通 → 家里路由器环境
+    # 关键：用接口类型排除 WLAN（手机热点/随身 WiFi 等不应触发静默）
+    $linkType = Get-ActiveLinkType
+    if (-not $lu -and $directOnline -and $linkType -eq 'Ethernet') {
+        Write-Log "检测到无 PPP 拨号但以太网直连外网通（家庭路由器环境，链路类型=$linkType），进入静默模式：不启动 NetKeeper、不弹窗" 'INFO'
+        $homeMode = $true
+        break
+    }
+
     if ($waitDeadline -and (Get-Date) -ge $waitDeadline) {
-        Write-Log "等待 $StartupWaitSeconds 秒仍未在线，启动一次 NetKeeper 客户端后开始守护" 'WARN'
+        # 超时仍无 PPP、且外网也不通 → 可能是刚开机还没拨号，或学校尚未联网
+        # 这里仍按原逻辑启动一次 NetKeeper 客户端尝试拨号
+        Write-Log "等待 $StartupWaitSeconds 秒仍未确认环境，启动一次 NetKeeper 客户端后开始守护" 'WARN'
         $exe = Join-Path $NetKeeperDir 'NetKeeper.exe'
         if (-not (Test-ClientAlive) -and (Test-Path $exe)) {
             try {
@@ -382,37 +349,85 @@ while ($true) {
     Start-Sleep -Seconds 1
 }
 
+# ---------- 家庭静默模式主循环 ----------
+# 一旦判定为家庭环境，本次开机周期内彻底不启动 NetKeeper、不拨号、不弹窗，
+# 并自动关闭被任何方式（NetKeeper 自身自启、系统残留等）拉起的 NetKeeper 进程，
+# 仅保持 NCSI 网络图标状态正确。下次开机会重新检测环境并重新判定：
+#   - 仍在家（无 PPP + 外网通）→ 继续静默
+#   - 回学校（无 PPP + 外网不通）→ 不进入静默，走正常拨号守护
+if ($homeMode) {
+    Write-Log '家庭环境静默模式：本次开机不启动 NetKeeper，自动关闭 NetKeeper 进程，下次开机重新判定环境'
+    while ($true) {
+        if ($Once) { Write-Log '检测结果：家庭环境静默中'; exit 0 }
+        Start-Sleep -Seconds 15
+        # 静默模式下强制关闭任何被拉起的 NetKeeper / NK 进程，防止其弹窗
+        if (Test-ClientAlive) {
+            Write-Log '静默模式下检测到 NetKeeper 进程被拉起，自动关闭' 'WARN'
+            Stop-Client
+        }
+        # 杀掉可能残留的拨号进程
+        Get-Process -Name 'NetKeeper' -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Log "静默模式关闭残留进程 NetKeeper (PID $($_.Id))" 'WARN' } catch {}
+        }
+        Hide-ClientWindow
+        # 静默期间只更新 NCSI 图标状态，不启动 NetKeeper、不 rasdial
+        $script:ActualOnline = Test-Online
+        Respond-NcsiProbe
+    }
+}
+
 $failCount = 0
 $restartCount = 0
+$consecutiveFailedRounds = 0
+$script:paused = $false
+$lastHeartbeat = Get-Date
 
 while ($true) {
-    Hide-ClientWindow
+    try {
+        Hide-ClientWindow
 
-    $linkOk = Test-PppLink
-    $online = $false
-    if ($linkOk) { $online = Test-Online }
-    $script:ActualOnline = $online
-    Respond-NcsiProbe
+        $linkOk = Test-PppLink
+        $online = $false
+        if ($linkOk) { $online = Test-Online }
+        $script:ActualOnline = $online
+        Respond-NcsiProbe
 
-    if ($online) {
-        if ($failCount -gt 0) { Write-Log '网络恢复正常' 'INFO' }
-        $failCount = 0
-        $restartCount = 0
-        if ($Once) { Write-Log '检测结果：在线'; exit 0 }
-        Start-Sleep -Milliseconds (1000 * $CheckInterval)
-        continue
-    }
+        # 心跳：每 60 秒写一次日志，证明主循环仍在运行（便于诊断卡死/退出）
+        if (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 60) {
+            Write-Log ("守护中：链路={0} 外网={1} 失败计数={2}" -f $(if($linkOk){'Up'}else{'Down'}), $(if($online){'通'}else{'断'}), $failCount) 'INFO'
+            $lastHeartbeat = Get-Date
+        }
 
-    # 链路已断属于确定性故障，立即判定；链路在但外网不通则需连续 2 次
-    if ($linkOk) { $failCount++ } else { $failCount = $FailThreshold }
+        if ($online) {
+            if ($failCount -gt 0 -or $script:paused) { Write-Log '网络恢复正常' 'INFO' }
+            $failCount = 0
+            $restartCount = 0
+            $consecutiveFailedRounds = 0
+            $script:paused = $false
+            if ($Once) { Write-Log '检测结果：在线'; exit 0 }
+            Start-Sleep -Milliseconds (1000 * $CheckInterval)
+            continue
+        }
 
-    if ($failCount -lt $FailThreshold) {
-        Start-Sleep -Milliseconds (1000 * $CheckInterval)
-        continue
-    }
+        # 已进入暂停状态：不再重启客户端、不再干预网络，
+        # 只保持 NetKeeper 客户端处于关闭状态 + NCSI 应答，直到下次开机重新运行本脚本
+        # （进程退出后重启，计数清零）才自动恢复重连。
+        if ($script:paused) {
+            if (Test-ClientAlive) { Stop-Client }
+            Start-Sleep -Seconds 30
+            continue
+        }
 
-    $reason = if (-not $linkOk) { "拨号连接 $RasEntry 未连接" } else { '拨号已连接但外网不通' }
-    Write-Log ("判定断网：{0}" -f $reason) 'WARN'
+        # 链路已断属于确定性故障，立即判定；链路在但外网不通则需连续 2 次
+        if ($linkOk) { $failCount++ } else { $failCount = $FailThreshold }
+
+        if ($failCount -lt $FailThreshold) {
+            Start-Sleep -Milliseconds (1000 * $CheckInterval)
+            continue
+        }
+
+        $reason = if (-not $linkOk) { "拨号连接 $RasEntry 未连接" } else { '拨号已连接但外网不通' }
+        Write-Log ("判定断网：{0}" -f $reason) 'WARN'
 
     # 链路已断时客户端自己重拨也要数秒，直接重启更快；仅“链路在但外网不通”才留自愈窗口
     $grace = if (Test-PppLink) { $GraceSeconds } else { 0 }
@@ -438,6 +453,10 @@ while ($true) {
         Start-Sleep -Seconds 300
         $restartCount = 0
         $failCount = 0
+        $consecutiveFailedRounds++
+        if ($MaxConsecutiveFailedRounds -gt 0 -and $consecutiveFailedRounds -ge $MaxConsecutiveFailedRounds) {
+            Enter-PausedState -FailedRounds $consecutiveFailedRounds
+        }
         continue
     }
 
@@ -445,13 +464,24 @@ while ($true) {
     if (Invoke-Reconnect -Attempt $restartCount) {
         $failCount = 0
         $restartCount = 0
+        $consecutiveFailedRounds = 0
         if ($Once) { exit 0 }
     } elseif ($restartCount -ge $MaxRestartPerRound) {
-        Write-Log '本轮重连全部失败，等待 5 分钟后重新尝试' 'ERROR'
-        Start-Sleep -Seconds 300
-        $restartCount = 0
-        $failCount = 0
+        $consecutiveFailedRounds++
+        if ($MaxConsecutiveFailedRounds -gt 0 -and $consecutiveFailedRounds -ge $MaxConsecutiveFailedRounds) {
+            Enter-PausedState -FailedRounds $consecutiveFailedRounds
+        } else {
+            Write-Log '本轮重连全部失败，等待 5 分钟后重新尝试' 'ERROR'
+            Start-Sleep -Seconds 300
+            $restartCount = 0
+            $failCount = 0
+        }
     } else {
         Start-Sleep -Seconds 10
+    }
+    } catch {
+        # 兜底：任何异常都不能让主循环退出，记录后继续下一轮
+        Write-Log "主循环异常（已捕获并继续）：$($_.Exception.Message)" 'ERROR'
+        Start-Sleep -Seconds 5
     }
 }
