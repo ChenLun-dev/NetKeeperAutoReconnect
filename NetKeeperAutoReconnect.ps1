@@ -312,8 +312,10 @@ while ($true) {
     Hide-ClientWindow
     $lu = Test-PppLink
     $directOnline = Test-Online   # 不依赖 PPP 接口，直接探测外网
-    $script:ActualOnline = $false
-    if ($lu) { $script:ActualOnline = Test-Online }
+    # ActualOnline 基于外网探测结果，不依赖 PPP 是否建立：
+    # 开机时 PPP 还没建立好但外网可能已通（NetKeeper 自启拨号中），
+    # 这时候如果 ActualOnline=false 会导致 NCSI 返回 204，Windows 弹门户页
+    $script:ActualOnline = $directOnline
     Respond-NcsiProbe
 
     if ($script:ActualOnline) {
