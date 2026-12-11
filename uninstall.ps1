@@ -12,6 +12,7 @@ Get-Process -Name '校园网断线重连' -ErrorAction SilentlyContinue | Stop-P
 $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 $lines = Get-Content $hosts -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'www\.msftconnecttest\.com' }
 if ($lines) { Set-Content $hosts $lines -Encoding ASCII }
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name 'EnableActiveProbing' -Value 1
 Remove-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name PassivePollPeriod -ErrorAction SilentlyContinue
 Restart-Service NlaSvc -Force -ErrorAction SilentlyContinue
 

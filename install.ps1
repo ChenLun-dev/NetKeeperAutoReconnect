@@ -23,6 +23,12 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Pr
 Start-ScheduledTask -TaskName $TaskName
 Write-Host "已注册并启动计划任务：$TaskName（登录后 $Delay 触发，最高权限，全程静默）" -ForegroundColor Green
 
+# 禁用 Windows NCSI 主动探测，避免开机时弹 msftconnecttest.com/redirect 门户页
+# 网络状态改用被动检测（有网关=有网），对 PPPoE 拨号场景完全够用
+$ncsiKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet'
+Set-ItemProperty -Path $ncsiKey -Name 'EnableActiveProbing' -Value 0
+Write-Host "已禁用 NCSI 主动探测（避免弹门户页）" -ForegroundColor Green
+
 # 注册窗口隐藏器（登录时触发，运行在用户桌面会话，负责隐藏 NetKeeper 窗口）
 $hiderPs1 = Join-Path $root 'HideNetKeeperWindow.ps1'
 if (Test-Path $hiderPs1) {
